@@ -40,6 +40,9 @@
 //   D22_dcache_s1_cancel      : dcache_s1 full-flush and selective branch-mispredict load retry cancellation
 //   D21_axi_ic_haz_wb_ic      : axi_ic_haz unblocks DCache WB behind un-dispatched ICache read, keeps in-flight hazard
 //   D21_axi_ic_stage_preempt  : axi_ic_stage read-by-read preemption (1-cycle hysteresis) & write-before-read same-line
+//   D21_axi_ic_wb_dispatch_race     : full axi_interconnect T0/T1/T2 dispatch race (Scen 1 liveness + Scen 2 ordering)
+//   D21_axi_ic_wb_read_preempt_race : full axi_interconnect same-tick pre_r_en + wr_acc[0] race
+//   D21_axi_ic_wb_preempt_hysteresis: full axi_interconnect pre_r_q hysteresis aligned with u_wr.ready_q[0] race
 module formal_fixes_tb;
   import ttg_cfg_pkg::*;
   import lsu_pkg::*;
@@ -372,6 +375,92 @@ module formal_fixes_tb;
     .li_wdata(stg_li_wd), .li_wstrb(stg_li_ws),
     .acc_o1_rd(stg_acc_o1_rd), .acc_o1_id(stg_acc_o1_id), .acc_o1_wr(stg_acc_o1_wr),
     .acc_new_rd(stg_acc_new_rd), .acc_new_id(stg_acc_new_id), .acc_new_wr(stg_acc_new_wr)
+  );
+
+  // ---- DUT: full axi_interconnect (D21 same-tick WB/ICache dispatch & preemption races) ----
+  logic         ic_rst_n = 1'b0;
+  logic         ic_phase0 = 1'b1;
+  logic         ic_m_rd_v [4];
+  logic [31:0]  ic_m_rd_a [4];
+  logic [7:0]   ic_m_rd_sz [4];
+  logic [3:0]   ic_m_rd_id [4];
+  logic         ic_m_rd_byp [4];
+  logic         ic_m_wr_v [2];
+  logic [31:0]  ic_m_wr_a [2];
+  logic [511:0] ic_m_wr_d [2];
+  logic [63:0]  ic_m_wr_strb [2];
+  logic [7:0]   ic_m_wr_sz [2];
+  logic [3:0]   ic_m_wr_id [2];
+  logic         ic_m_wr_byp [2];
+  logic         ic_lo_rd_rdy [4];
+  logic         ic_lo_wr_rdy [2];
+  logic         ic_m_rd_resp_v [4], ic_m_rd_acc [4], ic_m_rd_acc_new [4];
+  logic [3:0]   ic_m_rd_resp_id [4], ic_m_rd_acc_id [4], ic_m_rd_acc_new_id [4];
+  logic [511:0] ic_m_rd_resp_d [4];
+  logic         ic_m_wr_acc_new [2], ic_m_wr_acc [2], ic_m_wr_resp_v [2];
+  logic [3:0]   ic_m_wr_resp_id [2];
+  logic [1:0]   ic_m_wr_resp_r [2];
+  logic         ic_d_rready, ic_d_bready, ic_rd0_rdy, ic_rd3_rdy, ic_wr1_rdy;
+  logic         ic_d_arvalid, ic_d_awvalid, ic_d_wvalid, ic_d_wlast;
+  logic [5:0]   ic_d_arid, ic_d_awid;
+  logic [31:0]  ic_d_araddr, ic_d_awaddr;
+  logic [7:0]   ic_d_arlen, ic_d_awlen;
+  logic [255:0] ic_d_wdata;
+  logic [31:0]  ic_d_wstrb;
+  logic         ic_li_rd_v [4], ic_li_rd_byp [4], ic_li_rd_resp_rdy [4];
+  logic [31:0]  ic_li_rd_a [4];
+  logic [7:0]   ic_li_rd_sz [4];
+  logic [3:0]   ic_li_rd_id [4];
+  logic         ic_li_wr_v [2], ic_li_wr_byp [2], ic_li_wr_resp_rdy [2];
+  logic [31:0]  ic_li_wr_a [2];
+  logic [511:0] ic_li_wr_d [2];
+  logic [63:0]  ic_li_wr_strb [2];
+  logic [7:0]   ic_li_wr_sz [2];
+  logic [3:0]   ic_li_wr_id [2];
+  logic         ic_li_mrd_rdy, ic_li_mrd_rv, ic_li_mwr_rdy, ic_li_mwr_rv;
+  logic [511:0] ic_li_mrd_rd;
+  logic [3:0]   ic_li_mrd_rid;
+  logic [1:0]   ic_li_mwr_resp;
+
+  axi_interconnect u_axi_ic (
+    .clk(clk), .rst_n(ic_rst_n), .phase0(ic_phase0),
+    .m_rd_valid(ic_m_rd_v), .m_rd_addr(ic_m_rd_a), .m_rd_size(ic_m_rd_sz),
+    .m_rd_id(ic_m_rd_id), .m_rd_bypass(ic_m_rd_byp), .m_rd_resp_ready('{default: 1'b1}),
+    .m_wr_valid(ic_m_wr_v), .m_wr_addr(ic_m_wr_a), .m_wr_data(ic_m_wr_d),
+    .m_wr_strb(ic_m_wr_strb), .m_wr_size(ic_m_wr_sz), .m_wr_id(ic_m_wr_id),
+    .m_wr_bypass(ic_m_wr_byp), .m_wr_resp_ready('{default: 1'b1}),
+    .d_arready(1'b0), .d_rvalid(1'b0), .d_rid(6'd0), .d_rdata(256'd0),
+    .d_awready(1'b0), .d_wready(1'b0), .d_bvalid(1'b0), .d_bid(6'd0), .d_bresp(2'd0),
+    .lo_rd_req_ready(ic_lo_rd_rdy), .lo_rd_resp_valid('{default: 1'b0}),
+    .lo_rd_resp_id('{default: 4'd0}), .lo_rd_resp_data('{default: 512'd0}),
+    .lo_wr_req_ready(ic_lo_wr_rdy), .lo_wr_resp_valid('{default: 1'b0}),
+    .lo_wr_resp_id('{default: 4'd0}), .lo_wr_resp_resp('{default: 2'd0}),
+    .lo_mem_rd_req_valid(1'b0), .lo_mem_rd_req_addr(32'd0), .lo_mem_rd_req_size(8'd0), .lo_mem_rd_req_id(4'd0),
+    .lo_mem_wr_req_valid(1'b0), .lo_mem_wr_req_addr(32'd0), .lo_mem_wr_req_data(512'd0),
+    .lo_mem_wr_req_strb(64'd0), .lo_mem_wr_req_size(8'd0), .lo_mem_wr_req_id(4'd0),
+    .hz_lookup_valid(1'b0), .hz_lookup_is_write(1'b0), .hz_lookup_addr(32'd0),
+    .hz_lookup_master(2'd0), .hz_lookup_id(4'd0),
+    .hz_rresp_fresh('{default: 1'b0}), .hz_rresp_valid('{default: 1'b0}), .hz_rresp_id('{default: 4'd0}),
+    .hz_mshr_valid('{default: 1'b0}), .hz_mshr_is_write('{default: 1'b0}),
+    .hz_mshr_master('{default: 2'd0}), .hz_mshr_id('{default: 4'd0}), .hz_mshr_line('{default: 32'd0}),
+    .m_rd_resp_valid(ic_m_rd_resp_v), .m_rd_resp_id(ic_m_rd_resp_id), .m_rd_resp_data(ic_m_rd_resp_d),
+    .m_rd_accepted(ic_m_rd_acc), .m_rd_accepted_id(ic_m_rd_acc_id),
+    .m_rd_acc_new(ic_m_rd_acc_new), .m_rd_acc_new_id(ic_m_rd_acc_new_id),
+    .m_wr_acc_new(ic_m_wr_acc_new), .m_wr_accepted(ic_m_wr_acc),
+    .m_wr_resp_valid(ic_m_wr_resp_v), .m_wr_resp_id(ic_m_wr_resp_id), .m_wr_resp_resp(ic_m_wr_resp_r),
+    .d_rready(ic_d_rready), .d_bready(ic_d_bready),
+    .m_rd0_req_ready(ic_rd0_rdy), .m_rd3_req_ready(ic_rd3_rdy), .m_wr1_req_ready(ic_wr1_rdy),
+    .d_arvalid(ic_d_arvalid), .d_arid(ic_d_arid), .d_araddr(ic_d_araddr), .d_arlen(ic_d_arlen),
+    .d_awvalid(ic_d_awvalid), .d_awid(ic_d_awid), .d_awaddr(ic_d_awaddr), .d_awlen(ic_d_awlen),
+    .d_wvalid(ic_d_wvalid), .d_wdata(ic_d_wdata), .d_wstrb(ic_d_wstrb), .d_wlast(ic_d_wlast),
+    .li_rd_valid(ic_li_rd_v), .li_rd_addr(ic_li_rd_a), .li_rd_size(ic_li_rd_sz),
+    .li_rd_id(ic_li_rd_id), .li_rd_bypass(ic_li_rd_byp), .li_rd_resp_ready(ic_li_rd_resp_rdy),
+    .li_wr_valid(ic_li_wr_v), .li_wr_addr(ic_li_wr_a), .li_wr_data(ic_li_wr_d),
+    .li_wr_strb(ic_li_wr_strb), .li_wr_size(ic_li_wr_sz), .li_wr_id(ic_li_wr_id),
+    .li_wr_bypass(ic_li_wr_byp), .li_wr_resp_ready(ic_li_wr_resp_rdy),
+    .li_mem_rd_req_ready(ic_li_mrd_rdy), .li_mem_rd_resp_valid(ic_li_mrd_rv),
+    .li_mem_rd_resp_data(ic_li_mrd_rd), .li_mem_rd_resp_id(ic_li_mrd_rid),
+    .li_mem_wr_req_ready(ic_li_mwr_rdy), .li_mem_wr_resp_valid(ic_li_mwr_rv), .li_mem_wr_resp(ic_li_mwr_resp)
   );
 
   // ---- DUT: csr_read (G01..G05) ----
@@ -1208,13 +1297,16 @@ module formal_fixes_tb;
       @(posedge clk); #1;
       sel_ok = dc_slot_valid[0] && (!dc_slot_replayed[0]) && (dc_slot_id[0] == {1'b0, 25'd6, 6'd1}) &&
                (!dc_slot_valid[1]);
-      // Route request (id[31]==1) is never cancelled by ld_cancel_all
+      // Route requests (id[31]==1) are excluded from LSU cancellation and never enter hidden retry machinery
       @(negedge clk); dc_fr_valid = 1'b1;
       dc_ld_v = 4'b0001; dc_ld_addr[0] = 32'h8000_0000; dc_ld_id[0] = 32'h8000_0003;
       @(posedge clk); #1;
-      @(negedge clk); dc_ld_v = '0; dc_cancel_all = 1'b1;
+      route_ok = dc_slot_valid[0] && dc_slot_replayed[0] && (dc_slot_id[0] == 32'h8000_0003) && !dc_retry_issue[0];
+      @(negedge clk); dc_ld_v = '0; dc_cancel_all = 1'b1; #1;
+      route_ok = route_ok && dc_slot_valid[0] && dc_slot_replayed[0] && !dc_retry_issue[0] &&
+                 !u_dcache_s1.slot_killed[0] && !u_dcache_s1.rty_set[0];
       @(posedge clk); #1;
-      route_ok = !dc_slot_valid[0]; // id[31]==1 has retry_issue=0 (no hidden retry), verified clean
+      route_ok = route_ok && !dc_slot_valid[0] && !dc_retry_issue[0] && !u_dcache_s1.rty_valid_q[0];
       @(negedge clk); dc_cancel_all = 1'b0; dc_fr_valid = 1'b0;
       check("D22_dcache_s1_cancel", flush_ok && sel_ok && route_ok,
             $sformatf("flush=%0b sel=%0b route=%0b", flush_ok, sel_ok, route_ok));
@@ -1288,8 +1380,207 @@ module formal_fixes_tb;
             $sformatf("preempt=%0b hyst=%0b wr_first=%0b", preempt_ok, hyst_ok, wr_first_ok));
     end
 
+    // =========================================================================
+    // [D21] Full axi_interconnect: T0/T1/T2 dispatch race (Scenario 1 & 2)
+    // =========================================================================
+    begin
+      localparam logic [31:0]  LINE_X   = 32'h8000_1000;
+      localparam logic [31:0]  LINE_Y   = 32'h8000_2000;
+      localparam logic [511:0] WB_PAT1  = {16{32'hCAFE_BABE}};
+      localparam logic [63:0]  WB_STRB1 = 64'hFFFF_FFFF_FFFF_FFFF;
+      logic s1_ok, s2_ok, t2_acc;
+      for (int m = 0; m < 4; m++) begin
+        ic_m_rd_v[m] = 1'b0; ic_m_rd_a[m] = 32'd0; ic_m_rd_sz[m] = 8'd63;
+        ic_m_rd_id[m] = 4'd0; ic_m_rd_byp[m] = 1'b0; ic_lo_rd_rdy[m] = 1'b0;
+      end
+      for (int w = 0; w < 2; w++) begin
+        ic_m_wr_v[w] = 1'b0; ic_m_wr_a[w] = 32'd0; ic_m_wr_d[w] = 512'd0;
+        ic_m_wr_strb[w] = 64'd0; ic_m_wr_sz[w] = 8'd63; ic_m_wr_id[w] = 4'd0;
+        ic_m_wr_byp[w] = 1'b0; ic_lo_wr_rdy[w] = 1'b0;
+      end
+      ic_phase0 = 1'b1;
+      // Pass 1: Scenario 1 (lo_rd_req_ready[0]=0, lo_wr_req_ready[0]=1) + payload/ID check
+      @(negedge clk); ic_rst_n = 1'b0;
+      @(posedge clk); @(negedge clk); ic_rst_n = 1'b1;
+      // T0: ICache X (2-tick ready-first) & DCache Y (1-tick immediate)
+      ic_m_rd_v[0] = 1'b1; ic_m_rd_a[0] = LINE_X; ic_m_rd_id[0] = 4'hA;
+      ic_m_rd_v[1] = 1'b1; ic_m_rd_a[1] = LINE_Y; ic_m_rd_id[1] = 4'h5;
+      @(posedge clk); #1;
+      // T1: Hold ICache X (captures into up_rd_q[0]), drop DCache Y (dispatches to stg_q), present WB X (arms ready_q)
+      @(negedge clk);
+      ic_m_rd_v[1] = 1'b0;
+      ic_m_wr_v[0] = 1'b1; ic_m_wr_a[0] = LINE_X; ic_m_wr_id[0] = 4'hC;
+      ic_m_wr_d[0] = WB_PAT1; ic_m_wr_strb[0] = WB_STRB1;
+      @(posedge clk); #1;
+      s1_ok = ic_li_rd_v[1] && (ic_li_rd_a[1] == LINE_Y) && u_axi_ic.u_stage.up_rd_q[0].v && u_axi_ic.u_wr.ready_q[0];
+      // T2 (race tick): drop ICache X, hold WB X, LLC accepts Y -> WB captures, RD0 stays in up_rd_q[0], stage empty
+      @(negedge clk);
+      ic_m_rd_v[0] = 1'b0; ic_lo_rd_rdy[1] = 1'b1;
+      #1; t2_acc = u_axi_ic.wr_acc[0];
+      @(posedge clk); #1;
+      s1_ok = s1_ok && t2_acc && u_axi_ic.u_stage.up_wr_q[0].v && u_axi_ic.u_stage.up_rd_q[0].v &&
+              !u_axi_ic.u_stage.stg_q.v;
+      // T3: drop WB request & Y ready -> WB X dispatches to stage ahead of RD0 X
+      @(negedge clk);
+      ic_m_wr_v[0] = 1'b0; ic_lo_rd_rdy[1] = 1'b0;
+      @(posedge clk); #1;
+      s1_ok = s1_ok && ic_li_wr_v[0] && !ic_li_rd_v[0] && (ic_li_wr_a[0] == LINE_X) &&
+              (ic_li_wr_id[0] == 4'hC) && (ic_li_wr_d[0] == WB_PAT1) && (ic_li_wr_strb[0] == WB_STRB1) &&
+              u_axi_ic.u_stage.up_rd_q[0].v;
+      // T4: stall WB 1 tick -> payload remains stable & RD0 X stays queued
+      @(posedge clk); #1;
+      s1_ok = s1_ok && ic_li_wr_v[0] && (ic_li_wr_d[0] == WB_PAT1) && (ic_li_wr_strb[0] == WB_STRB1) &&
+              u_axi_ic.u_stage.up_rd_q[0].v;
+      // T5: Scenario 1 liveness — lo_wr_req_ready[0]=1 while lo_rd_req_ready[0]=0 -> WB drains, then RD0 X stages
+      @(negedge clk); ic_lo_wr_rdy[0] = 1'b1; ic_lo_rd_rdy[0] = 1'b0;
+      @(posedge clk); #1;
+      s1_ok = s1_ok && ic_li_rd_v[0] && !ic_li_wr_v[0] && (ic_li_rd_a[0] == LINE_X) && (ic_li_rd_id[0] == 4'hA);
+      // T6: accept RD0 X -> interconnect drains cleanly
+      @(negedge clk); ic_lo_wr_rdy[0] = 1'b0; ic_lo_rd_rdy[0] = 1'b1;
+      @(posedge clk); #1;
+      s1_ok = s1_ok && !u_axi_ic.u_stage.stg_q.v && !u_axi_ic.u_stage.up_rd_q[0].v && !u_axi_ic.u_stage.up_wr_q[0].v;
+
+      // Pass 2: Scenario 2 ordering (both lo_rd_req_ready[0]=1 and lo_wr_req_ready[0]=1 from T3 -> WB beats RD0)
+      @(negedge clk); ic_lo_rd_rdy[0] = 1'b0; ic_rst_n = 1'b0;
+      @(posedge clk); @(negedge clk); ic_rst_n = 1'b1;
+      ic_m_rd_v[0] = 1'b1; ic_m_rd_a[0] = LINE_X; ic_m_rd_id[0] = 4'hA;
+      ic_m_rd_v[1] = 1'b1; ic_m_rd_a[1] = LINE_Y; ic_m_rd_id[1] = 4'h5;
+      @(posedge clk); #1;
+      @(negedge clk);
+      ic_m_rd_v[1] = 1'b0;
+      ic_m_wr_v[0] = 1'b1; ic_m_wr_a[0] = LINE_X; ic_m_wr_id[0] = 4'hC;
+      ic_m_wr_d[0] = WB_PAT1; ic_m_wr_strb[0] = WB_STRB1;
+      @(posedge clk); #1;
+      @(negedge clk); ic_m_rd_v[0] = 1'b0; ic_lo_rd_rdy[1] = 1'b1;
+      @(posedge clk); #1;
+      @(negedge clk); ic_m_wr_v[0] = 1'b0; ic_lo_rd_rdy[1] = 1'b0;
+      ic_lo_wr_rdy[0] = 1'b1; ic_lo_rd_rdy[0] = 1'b1;
+      @(posedge clk); #1; // T3 post-edge: WB X presented FIRST even with both ready
+      s2_ok = ic_li_wr_v[0] && !ic_li_rd_v[0] && (ic_li_wr_a[0] == LINE_X) && (ic_li_wr_d[0] == WB_PAT1);
+      @(posedge clk); #1; // T4 post-edge: WB X popped, now RD0 X presented SECOND
+      s2_ok = s2_ok && ic_li_rd_v[0] && !ic_li_wr_v[0] && (ic_li_rd_a[0] == LINE_X) && (ic_li_rd_id[0] == 4'hA);
+      @(negedge clk); ic_lo_wr_rdy[0] = 1'b0; ic_lo_rd_rdy[0] = 1'b0;
+      check("D21_axi_ic_wb_dispatch_race", s1_ok && s2_ok,
+            $sformatf("scen1=%0b scen2=%0b", s1_ok, s2_ok));
+    end
+
+    // =========================================================================
+    // [D21] Full axi_interconnect: same-tick pre_r_en + wr_acc[0] race
+    // =========================================================================
+    begin
+      localparam logic [31:0]  LINE_X   = 32'h8000_1000;
+      localparam logic [31:0]  LINE_Y   = 32'h8000_2000;
+      localparam logic [511:0] WB_PAT2  = {16{32'hDEAD_BEEF}};
+      localparam logic [63:0]  WB_STRB2 = 64'hF0F0_F0F0_0F0F_0F0F;
+      logic ok, t2_acc;
+      for (int m = 0; m < 4; m++) begin
+        ic_m_rd_v[m] = 1'b0; ic_m_rd_a[m] = 32'd0; ic_m_rd_sz[m] = 8'd63;
+        ic_m_rd_id[m] = 4'd0; ic_m_rd_byp[m] = 1'b0; ic_lo_rd_rdy[m] = 1'b0;
+      end
+      for (int w = 0; w < 2; w++) begin
+        ic_m_wr_v[w] = 1'b0; ic_m_wr_a[w] = 32'd0; ic_m_wr_d[w] = 512'd0;
+        ic_m_wr_strb[w] = 64'd0; ic_m_wr_sz[w] = 8'd63; ic_m_wr_id[w] = 4'd0;
+        ic_m_wr_byp[w] = 1'b0; ic_lo_wr_rdy[w] = 1'b0;
+      end
+      ic_phase0 = 1'b1;
+      @(negedge clk); ic_rst_n = 1'b0;
+      @(posedge clk); @(negedge clk); ic_rst_n = 1'b1;
+      // T0: ICache X + DCache Y
+      ic_m_rd_v[0] = 1'b1; ic_m_rd_a[0] = LINE_X; ic_m_rd_id[0] = 4'hA;
+      ic_m_rd_v[1] = 1'b1; ic_m_rd_a[1] = LINE_Y; ic_m_rd_id[1] = 4'h5;
+      @(posedge clk); #1;
+      // T1: Hold ICache X, drop DCache Y, present WB X (arms ready_q[0])
+      @(negedge clk);
+      ic_m_rd_v[1] = 1'b0;
+      ic_m_wr_v[0] = 1'b1; ic_m_wr_a[0] = LINE_X; ic_m_wr_id[0] = 4'hE;
+      ic_m_wr_d[0] = WB_PAT2; ic_m_wr_strb[0] = WB_STRB2;
+      @(posedge clk); #1;
+      // T2 (pre_r_en race tick): keep lo_rd_req_ready[1]=0 while wr_acc[0]=1 -> RD0 X MUST NOT preempt Y!
+      @(negedge clk);
+      ic_m_rd_v[0] = 1'b0; ic_lo_rd_rdy[1] = 1'b0;
+      #1; t2_acc = u_axi_ic.wr_acc[0];
+      @(posedge clk); #1;
+      ok = t2_acc && u_axi_ic.u_stage.up_wr_q[0].v && u_axi_ic.u_stage.up_rd_q[0].v &&
+           u_axi_ic.u_stage.stg_q.v && !u_axi_ic.u_stage.stg_q.is_wr &&
+           (u_axi_ic.u_stage.stg_q.master == 2'd1) && !u_axi_ic.u_stage.pre_r_q;
+      // T3: drop WB request, keep Y stalled -> captured WB X preempts stalled Y (pre_w_en=1)
+      @(negedge clk); ic_m_wr_v[0] = 1'b0;
+      @(posedge clk); #1;
+      ok = ok && ic_li_wr_v[0] && (ic_li_wr_a[0] == LINE_X) && (ic_li_wr_id[0] == 4'hE) &&
+           (ic_li_wr_d[0] == WB_PAT2) && (ic_li_wr_strb[0] == WB_STRB2) &&
+           u_axi_ic.u_stage.up_rd_q[0].v && (u_axi_ic.u_stage.up_rd_q[0].id == 4'hA) &&
+           u_axi_ic.u_stage.up_rd_q[1].v && (u_axi_ic.u_stage.up_rd_q[1].id == 4'h5);
+      // T4: accept WB X -> both reads preserved cleanly (one staged, one queued)
+      @(negedge clk); ic_lo_wr_rdy[0] = 1'b1;
+      @(posedge clk); #1;
+      ok = ok && !ic_li_wr_v[0] && u_axi_ic.u_stage.stg_q.v && !u_axi_ic.u_stage.stg_q.is_wr &&
+           ((ic_li_rd_v[0] && (ic_li_rd_id[0] == 4'hA) && u_axi_ic.u_stage.up_rd_q[1].v &&
+             (u_axi_ic.u_stage.up_rd_q[1].id == 4'h5)) ||
+            (ic_li_rd_v[1] && (ic_li_rd_id[1] == 4'h5) && u_axi_ic.u_stage.up_rd_q[0].v &&
+             (u_axi_ic.u_stage.up_rd_q[0].id == 4'hA)));
+      @(negedge clk); ic_lo_wr_rdy[0] = 1'b0;
+      check("D21_axi_ic_wb_read_preempt_race", ok, "pre_r_en + wr_acc[0] race failed");
+    end
+
+    // =========================================================================
+    // [D21] Full axi_interconnect: pre_r_q hysteresis aligned with u_wr.ready_q[0]
+    // =========================================================================
+    begin
+      localparam logic [31:0]  LINE_X   = 32'h8000_1000;
+      localparam logic [31:0]  LINE_Y   = 32'h8000_2000;
+      localparam logic [511:0] WB_PAT3  = {16{32'h1234_5678}};
+      localparam logic [63:0]  WB_STRB3 = 64'hAAAA_5555_FFFF_00FF;
+      logic ok, t2_acc;
+      for (int m = 0; m < 4; m++) begin
+        ic_m_rd_v[m] = 1'b0; ic_m_rd_a[m] = 32'd0; ic_m_rd_sz[m] = 8'd63;
+        ic_m_rd_id[m] = 4'd0; ic_m_rd_byp[m] = 1'b0; ic_lo_rd_rdy[m] = 1'b0;
+      end
+      for (int w = 0; w < 2; w++) begin
+        ic_m_wr_v[w] = 1'b0; ic_m_wr_a[w] = 32'd0; ic_m_wr_d[w] = 512'd0;
+        ic_m_wr_strb[w] = 64'd0; ic_m_wr_sz[w] = 8'd63; ic_m_wr_id[w] = 4'd0;
+        ic_m_wr_byp[w] = 1'b0; ic_lo_wr_rdy[w] = 1'b0;
+      end
+      ic_phase0 = 1'b1;
+      @(negedge clk); ic_rst_n = 1'b0;
+      @(posedge clk); @(negedge clk); ic_rst_n = 1'b1;
+      // Setup: get stg_q = RD(0, X) and up_rd_q[1] = RD(1, Y) with pre_r_q = 0
+      ic_m_rd_v[0] = 1'b1; ic_m_rd_a[0] = LINE_X; ic_m_rd_id[0] = 4'hA;
+      @(posedge clk); #1; // arm ready_q[0]
+      @(posedge clk); #1; // capture RD(0, X) into up_rd_q[0]
+      @(negedge clk);
+      ic_m_rd_v[0] = 1'b0;
+      ic_m_rd_v[1] = 1'b1; ic_m_rd_a[1] = LINE_Y; ic_m_rd_id[1] = 4'h5;
+      @(posedge clk); #1; // RD(0, X) dispatches to stg_q, RD(1, Y) captures into up_rd_q[1]
+      ok = ic_li_rd_v[0] && (ic_li_rd_a[0] == LINE_X) && u_axi_ic.u_stage.up_rd_q[1].v && !u_axi_ic.u_stage.pre_r_q;
+      // T0: drop DCache Y req, present WB X (blocked by stg_q=X -> ready_q[0] stays 0); RD(1, Y) preempts RD(0, X)
+      @(negedge clk);
+      ic_m_rd_v[1] = 1'b0;
+      ic_m_wr_v[0] = 1'b1; ic_m_wr_a[0] = LINE_X; ic_m_wr_id[0] = 4'hD;
+      ic_m_wr_d[0] = WB_PAT3; ic_m_wr_strb[0] = WB_STRB3;
+      @(posedge clk); #1;
+      ok = ok && ic_li_rd_v[1] && (ic_li_rd_a[1] == LINE_Y) && u_axi_ic.u_stage.up_rd_q[0].v &&
+           u_axi_ic.u_stage.pre_r_q && !u_axi_ic.u_wr.ready_q[0];
+      // T1: hysteresis tick (pre_r_q==1 suppresses pre_r_en -> pre_r_q<=0; stg_q=Y unblocks WB X -> ready_q[0]<=1)
+      @(posedge clk); #1;
+      ok = ok && ic_li_rd_v[1] && u_axi_ic.u_stage.up_rd_q[0].v &&
+           !u_axi_ic.u_stage.pre_r_q && u_axi_ic.u_wr.ready_q[0];
+      // T2 (hysteresis-aligned race tick): pre_r_q==0 & wr_acc[0]==1 -> RD(0, X) MUST stay in up_rd_q[0]!
+      @(negedge clk); #1; t2_acc = u_axi_ic.wr_acc[0];
+      @(posedge clk); #1;
+      ok = ok && t2_acc && u_axi_ic.u_stage.up_wr_q[0].v && u_axi_ic.u_stage.up_rd_q[0].v &&
+           ic_li_rd_v[1] && !u_axi_ic.u_stage.pre_r_q;
+      // T3: drop WB X req -> captured WB X preempts stalled Y with payload/strb/ID intact
+      @(negedge clk); ic_m_wr_v[0] = 1'b0;
+      @(posedge clk); #1;
+      ok = ok && ic_li_wr_v[0] && (ic_li_wr_a[0] == LINE_X) && (ic_li_wr_id[0] == 4'hD) &&
+           (ic_li_wr_d[0] == WB_PAT3) && (ic_li_wr_strb[0] == WB_STRB3) &&
+           u_axi_ic.u_stage.up_rd_q[0].v && (u_axi_ic.u_stage.up_rd_q[0].id == 4'hA) &&
+           u_axi_ic.u_stage.up_rd_q[1].v && (u_axi_ic.u_stage.up_rd_q[1].id == 4'h5);
+      check("D21_axi_ic_wb_preempt_hysteresis", ok, "pre_r_q hysteresis-aligned race failed");
+    end
+
     if (fail_cnt == 0) begin
-      $display("FORMAL_FIXES_TB: ALL 39 TESTS PASSED");
+      $display("FORMAL_FIXES_TB: ALL 42 TESTS PASSED");
       $finish;
     end else begin
       $display("FORMAL_FIXES_TB: %0d TEST(S) FAILED", fail_cnt);

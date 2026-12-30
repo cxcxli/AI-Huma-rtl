@@ -1,6 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export PATH="$HOME/rv64spec/verilator_src/bin:/workspace/miniforge3/envs/eda/bin:$PATH"
+if [[ -z "${VERILATOR:-}" ]]; then
+  VERILATOR=verilator
+  if ! command -v "$VERILATOR" >/dev/null 2>&1; then
+    for tool_dir in \
+      "${HOME:-}/rv64spec/verilator_src/bin" \
+      "/workspace/miniforge3/envs/eda/bin"
+    do
+      if [[ -x "$tool_dir/verilator" ]]; then
+        case ":${PATH:-}:" in
+          *":$tool_dir:"*) ;;
+          *) export PATH="${PATH:+$PATH:}$tool_dir" ;;
+        esac
+        break
+      fi
+    done
+  fi
+fi
+
+if ! command -v "$VERILATOR" >/dev/null 2>&1; then
+  printf 'Verilator executable not found: %s\n' "$VERILATOR" >&2
+  exit 127
+fi
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
@@ -8,7 +29,7 @@ MDIR="build/formal_fixes"
 rm -rf "$MDIR"
 mkdir -p "$MDIR"
 
-verilator --binary --timing -j 4 -Wno-fatal \
+"$VERILATOR" --binary --timing -j 4 -Wno-fatal \
   -Irtl/common -Irtl/backend/lsu -Irtl/backend/csr -Irtl/backend/tlb_mmu -Irtl/backend/idu \
   -Irtl/backend/exu_fu -Irtl/backend/rob -Irtl/backend/rob/pkg -Irtl/backend/ren \
   -Irtl/memsys/dcache -Irtl/memsys/axi_interconnect \
@@ -45,6 +66,12 @@ verilator --binary --timing -j 4 -Wno-fatal \
   rtl/memsys/axi_interconnect/axi_ic_pkg.sv \
   rtl/memsys/axi_interconnect/axi_ic_haz.sv \
   rtl/memsys/axi_interconnect/axi_ic_stage.sv \
+  rtl/memsys/axi_interconnect/axi_ic_rd.sv \
+  rtl/memsys/axi_interconnect/axi_ic_wr.sv \
+  rtl/memsys/axi_interconnect/axi_ic_ar.sv \
+  rtl/memsys/axi_interconnect/axi_ic_aw.sv \
+  rtl/memsys/axi_interconnect/axi_ic_resp.sv \
+  rtl/memsys/axi_interconnect/axi_interconnect.sv \
   tests/formal_fixes/formal_fixes_tb.sv \
   --top-module formal_fixes_tb \
   -Mdir "$MDIR"

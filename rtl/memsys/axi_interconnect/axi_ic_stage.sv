@@ -116,23 +116,29 @@ module axi_ic_stage
   logic [2:0] rr_pre;
   logic       pop;
 
-  logic [NW-1:0] elig_w, uw_st, wkeep;
+  logic [NW-1:0] elig_w, uw_st;
   logic [NW-1:0] uw_ur [NR];
   logic [NR-1:0] rd_wr_same, elig_r, pre_r_hi_mask, pre_r_hi_sel, pre_r_lo_sel, pre_r_sel;
-  logic          pre_r_hi_any, pre_r_lo_any;
+  logic          wb_ic_same, pre_r_hi_any, pre_r_lo_any;
   logic [1:0]    rr_r_ptr, pre_r_pick;
-  logic          pre_can, pre_w_en, pre_r_en, pre_any, pre_pick;
+  logic          pre_can, pre_w_en, pre_r_en, pre_pick;
   logic [2:0]    rr_next_w, rr_next_r;
 
-  // Registered-state comparators (completely off the lo_rd_ready timing path)
+  // Registered-state + same-tick WB-accept comparators (off the lo_rd_ready timing path)
   always_comb begin
     rr_r_ptr      = '0;
     elig_w        = '0;
     uw_st         = '0;
+    wb_ic_same    = 1'b0;
     rd_wr_same    = '0;
     elig_r        = '0;
     pre_r_hi_mask = '0;
     rr_r_ptr      = (rr_q < 3'(unsigned'(NR))) ? rr_q[1:0] : 2'd0;
+    // If MASTER_DCACHE_W accepts a same-line writeback this tick (exempted in axi_ic_haz for m==0),
+    // hold up_rd_q[0] out of both read preemption (elig_r[0]) and dispatch (port_v[0]) so the WB
+    // captures into up_wr_q[MASTER_DCACHE_W] and dispatches ahead of the ICache read next tick.
+    wb_ic_same    = up_rd_q[0].v && wr_acc[MASTER_DCACHE_W]
+                    && (line64(wr_addr[MASTER_DCACHE_W]) == line64(up_rd_q[0].addr));
     for (int w = 0; w < NW; w++) begin
       uw_st[w]  = up_wr_q[w].v && (line64(up_wr_q[w].addr) == line64(stg_q.addr));
       elig_w[w] = up_wr_q[w].v && !uw_st[w];
@@ -142,7 +148,7 @@ module axi_ic_stage
       for (int w = 0; w < NW; w++) begin
         uw_ur[m][w] = up_wr_q[w].v && (line64(up_wr_q[w].addr) == line64(up_rd_q[m].addr));
       end
-      rd_wr_same[m]    = |uw_ur[m];
+      rd_wr_same[m]    = (|uw_ur[m]) || ((m == 0) && wb_ic_same);
       elig_r[m]        = up_rd_q[m].v && (2'(unsigned'(m)) != stg_q.master) && !rd_wr_same[m];
       pre_r_hi_mask[m] = (2'(unsigned'(m)) >= rr_r_ptr);
     end
@@ -162,7 +168,6 @@ module axi_ic_stage
     pre_can   = stg_pop.v && !stg_pop.is_wr && !lo_rd_ready[stg_pop.master] && !up_rd_q[stg_pop.master].v;
     pre_w_en  = pre_can && (|elig_w);
     pre_r_en  = pre_can && !pre_r_q && !(|elig_w) && (pre_r_hi_any || pre_r_lo_any);
-    pre_any   = pre_w_en || pre_r_en;
     pre_pick  = rr_q[0] ? (elig_w[1] ? 1'b1 : 1'b0) : (elig_w[0] ? 1'b0 : 1'b1);
     rr_next_w = ({2'b0, pre_pick} + 3'(unsigned'(NR)) + 3'd1 == N_PORTS)
                 ? 3'd0 : ({2'b0, pre_pick} + 3'(unsigned'(NR)) + 3'd1);
@@ -188,34 +193,25 @@ module axi_ic_stage
     end
   end
 
-  // dispatch: first valid port in round-robin order starting at rr
+  // dispatch: first valid port in round-robin order starting at rr_q (only consumed when !stg_pre.v,
+  // which implies !stg_pop.v && !pre_w_en && !pre_r_en, so pre_rd==up_rd_q, pre_wr==up_wr_q, rr_pre==rr_q)
   stage_t stg_dis;
   rd_slot_t dis_rd [NR];
   wr_slot_t dis_wr [NW];
   logic [2:0] rr_dis;
-  logic [NR-1:0] pre_rd_wr_same;
   logic [NR+NW-1:0] port_v, port_hi, port_sel;
   logic [NR+NW-1:0] hi_sel, lo_sel;
   logic hi_any, lo_any;
 
   always_comb begin
-    wkeep          = '1;
-    pre_rd_wr_same = '0;
-    port_v         = '0;
-    port_hi        = '0;
-    for (int w = 0; w < NW; w++) begin
-      wkeep[w] = !(pre_w_en && (pre_pick == 1'(unsigned'(w))));
-    end
+    port_v  = '0;
+    port_hi = '0;
     for (int m = 0; m < NR; m++) begin
-      // select from precomputed registered-state comparators (no 26-bit compare after lo_rd_ready)
-      pre_rd_wr_same[m] = (pre_any && (2'(unsigned'(m)) == stg_q.master))
-                          ? (|(uw_st & wkeep))
-                          : (|(uw_ur[m] & wkeep));
-      // if a write to the same line is already captured, dispatch the write before the read
-      port_v[m] = pre_rd[m].v && !pre_rd_wr_same[m];
+      // if a write to the same line is captured (or accepted this tick for WB vs ICache), dispatch write first
+      port_v[m] = up_rd_q[m].v && !rd_wr_same[m];
     end
-    for (int w = 0; w < NW; w++) port_v[NR + w] = pre_wr[w].v;
-    for (int p = 0; p < NR + NW; p++) port_hi[p] = (3'(unsigned'(p)) >= rr_pre);
+    for (int w = 0; w < NW; w++) port_v[NR + w] = up_wr_q[w].v;
+    for (int p = 0; p < NR + NW; p++) port_hi[p] = (3'(unsigned'(p)) >= rr_q);
   end
   ttg_first_set #(.N(NR+NW)) u_hi (.req(port_v & port_hi), .onehot(hi_sel), .any(hi_any));
   ttg_first_set #(.N(NR+NW)) u_lo (.req(port_v), .onehot(lo_sel), .any(lo_any));
@@ -228,16 +224,16 @@ module axi_ic_stage
     for (int w = 0; w < NW; w++) dis_wr[w] = pre_wr[w];
     if (!stg_pre.v && (hi_any || lo_any)) begin
       for (int m = 0; m < NR; m++) if (port_sel[m]) begin
-        stg_dis = '{v: 1'b1, is_wr: 1'b0, master: 2'(m), addr: pre_rd[m].addr, size: pre_rd[m].size, id: pre_rd[m].id,
-                    byp: pre_rd[m].byp, data: '0, strb: '0};
+        stg_dis = '{v: 1'b1, is_wr: 1'b0, master: 2'(unsigned'(m)), addr: up_rd_q[m].addr, size: up_rd_q[m].size,
+                    id: up_rd_q[m].id, byp: up_rd_q[m].byp, data: '0, strb: '0};
         dis_rd[m] = '0;
-        rr_dis = 3'((m + 1) % (NR + NW));
+        rr_dis = 3'(unsigned'((m + 1) % (NR + NW)));
       end
       for (int w = 0; w < NW; w++) if (port_sel[NR + w]) begin
-        stg_dis = '{v: 1'b1, is_wr: 1'b1, master: 2'(w), addr: pre_wr[w].addr, size: pre_wr[w].size, id: pre_wr[w].id,
-                    byp: pre_wr[w].byp, data: pre_wr[w].data, strb: pre_wr[w].strb};
+        stg_dis = '{v: 1'b1, is_wr: 1'b1, master: 2'(unsigned'(w)), addr: up_wr_q[w].addr, size: up_wr_q[w].size,
+                    id: up_wr_q[w].id, byp: up_wr_q[w].byp, data: up_wr_q[w].data, strb: up_wr_q[w].strb};
         dis_wr[w] = '0;
-        rr_dis = 3'((NR + w + 1) % (NR + NW));
+        rr_dis = 3'(unsigned'((NR + w + 1) % (NR + NW)));
       end
     end
   end
@@ -321,6 +317,10 @@ module axi_ic_stage
   for (genvar w = 0; w < NW; w++) begin : g_as
     assert property (@(posedge clk) disable iff (!rst_n) !(wr_acc[w] && dis_wr[w].v))
       else $error("axi_ic_stage: write accepted into an occupied capture slot of master %0d (llc_upstream_write_q)", w);
+    // Under the interconnect hazard contract, a staged read must never coexist with a queued same-line write.
+    assert property (@(posedge clk) disable iff (!rst_n)
+      !(stg_q.v && !stg_q.is_wr && up_wr_q[w].v && (line64(up_wr_q[w].addr) == line64(stg_q.addr))))
+      else $error("axi_ic_stage: staged read conflicts with queued same-line write %0d", w);
   end
 `endif
 endmodule
